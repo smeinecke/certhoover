@@ -21,8 +21,17 @@ pub struct ServiceConfig {
     pub batch_size: usize,
     pub max_batch_age_secs: u64,
     pub logging_level: String,
+    // parallel insert workers consuming the batch channel - one worker
+    // serializes three ClickHouse round trips (dedup lookup, insert,
+    // record_seen) per batch and throughput-caps at the ingestion rate
+    #[serde(default = "default_insert_workers")]
+    pub insert_workers: usize,
     #[serde(default)]
     pub debug_log_first_batch_record: bool,
+}
+
+fn default_insert_workers() -> usize {
+    4
 }
 
 #[derive(Debug, Deserialize)]

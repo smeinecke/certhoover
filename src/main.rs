@@ -30,8 +30,12 @@ async fn main() -> Result<()> {
 
     // Larger buffer absorbs bursts: if the batcher falls behind, the ws task
     // stalls here instead of backpressuring TCP until certstream-server drops.
-    let (ws_sender, ws_receiver) = tokio::sync::mpsc::channel(1000);
-    let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(100);
+    // ws buffer absorbs insert-side variance: 32k messages is ~30-60s of
+    // typical traffic, orders of magnitude beyond certstream-server's own
+    // per-client buffer - the server drops certs when IT fills, so every
+    // message of slack here is loss avoidance.
+    let (ws_sender, ws_receiver) = tokio::sync::mpsc::channel(32768);
+    let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(64);
 
     let batch_size = config.service.batch_size;
     let max_batch_age = Duration::from_secs(config.service.max_batch_age_secs);
@@ -62,17 +66,32 @@ async fn main() -> Result<()> {
 
     let enable_systemd_notify = config.service.enable_systemd_notify.unwrap_or(false);
     let debug_log_first_batch_record = config.service.debug_log_first_batch_record;
-    insert_records(
-        ch_client,
-        batch_receiver,
-        enable_systemd_notify,
-        debug_log_first_batch_record,
-    )
-    .await
-    .with_context(|| "Failed to insert records into ClickHouse")?;
+
+    // Parallel insert workers: each batch costs three serialized ClickHouse
+    // round trips (dedup lookup, insert, record_seen) - a single consumer
+    // caps below the ingestion rate whenever a round trip degrades, which
+    // backpressures the websocket until certstream-server starts dropping
+    // certs. N workers overlap the round trips; insert order does not
+    // matter. Duplicates from racing dedup checks are rare and explicitly
+    // tolerated over loss by the pipeline design.
+    let workers = config.service.insert_workers.max(1);
+    maybe_create_table(&ch_client).await?;
+    let shared_receiver = std::sync::Arc::new(tokio::sync::Mutex::new(batch_receiver));
+    let mut worker_handles = Vec::new();
+    for id in 0..workers {
+        let client = ch_client.clone();
+        let rx = shared_receiver.clone();
+        worker_handles.push(tokio::spawn(async move {
+            insert_records(client, rx, enable_systemd_notify, debug_log_first_batch_record, id).await
+        }));
+    }
+    info!("started {workers} insert workers");
 
     websocket_task.await.context("Websocket task failed")?;
     batcher_task.await.context("Batcher task failed")?;
+    for h in worker_handles {
+        h.await.context("Insert worker panicked")??;
+    }
     Ok(())
 }
 
@@ -203,9 +222,10 @@ async fn record_seen(client: &Client, keys: &[String]) {
 
 async fn insert_records(
     client: Client,
-    mut batch_receiver: tokio::sync::mpsc::Receiver<Vec<TransparencyRecord>>,
+    batch_receiver: std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<TransparencyRecord>>>>,
     enable_systemd_notify: bool,
     debug_log_first_batch_record: bool,
+    worker_id: usize,
 ) -> Result<()> {
     // Process batch of records for insertion.
     // List::default() is an EMPTY list (wildcard rule only) - suffix()
@@ -215,11 +235,10 @@ async fn insert_records(
     // snapshot of publicsuffix.org's list is vendored into the binary.
     let list = List::from_bytes(include_bytes!("../public_suffix_list.dat"))
         .expect("embedded public_suffix_list.dat must parse");
-    maybe_create_table(&client).await?;
 
     // Ping the watchdog on an independent cadence - a slow ClickHouse call
     // (big dedup lookup, contended insert) must not starve liveness pings.
-    if enable_systemd_notify {
+    if enable_systemd_notify && worker_id == 0 {
         #[cfg(unix)]
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(25));
@@ -230,7 +249,15 @@ async fn insert_records(
         });
     }
 
-    while let Some(batch) = batch_receiver.recv().await {
+    // NB: the lock must drop before processing starts - a while-let
+    // scrutinee temporary lives for the whole body, which would serialize
+    // every worker onto one mutex. recv inside a block, process outside.
+    loop {
+        let batch = {
+            let mut rx = batch_receiver.lock().await;
+            rx.recv().await
+        };
+        let Some(batch) = batch else { break };
         if debug_log_first_batch_record {
             if let Some(first) = batch.first() {
                 info!("First record in batch: {:?}", first);
@@ -283,7 +310,16 @@ async fn insert_records(
                 }
             }
         }
-        record_seen(&client, &keys).await;
+        // record_seen in a detached task: the insert is durable at this
+        // point, so a late seen-record only widens the dupe window slightly
+        // instead of failing certs - and the worker starts the next batch's
+        // round trips immediately instead of serializing a third RTT.
+        {
+            let client = client.clone();
+            tokio::spawn(async move {
+                record_seen(&client, &keys).await;
+            });
+        }
         info!(
             "Written batch of {} records, expanded to {} rows ({} already seen)",
             batch.len(),
