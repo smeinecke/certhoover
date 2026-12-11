@@ -80,7 +80,9 @@ async fn main() -> Result<()> {
             let legacy = HIT_LEGACY.swap(0, Ordering::Relaxed);
             let hits = young + mid + legacy;
             if keys > 0 {
-                info!(
+                // warn-level on purpose: production runs logging_level=warn, and
+                // this telemetry is the measurement output, not noise.
+                warn!(
                     "dedup-telemetry: keys={keys} hits={hits} ({:.1}%) young<24h={young} mid24h+={mid} legacy={legacy}",
                     hits as f64 * 100.0 / keys as f64
                 );
