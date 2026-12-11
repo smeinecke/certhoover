@@ -213,7 +213,7 @@ async fn record_seen(client: &Client, keys: &[String]) {
             .map(|k| format!("unhex('{k}')"))
             .collect::<Vec<_>>()
             .join(",");
-        let q = format!("INSERT INTO seen_certs SELECT arrayJoin([{list}])");
+        let q = format!("INSERT INTO seen_certs (h) SELECT arrayJoin([{list}])");
         if let Err(e) = client.query(&q).execute().await {
             warn!("seen_certs insert failed: {e}");
         }
