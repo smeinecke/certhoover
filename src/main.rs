@@ -23,6 +23,95 @@ static HIT_YOUNG: AtomicU64 = AtomicU64::new(0); // first seen < 24h ago
 static HIT_MID: AtomicU64 = AtomicU64::new(0);   // first seen 24h+ ago, post-ALTER
 static HIT_LEGACY: AtomicU64 = AtomicU64::new(0); // pre-ALTER rows, true age unknown but old
 const TS_ACCURATE_SINCE: u32 = 1768088700; // 2026-12-11 01:25:00 UTC - ALTER completion minus margin
+
+// ---- in-memory dedup window ----
+// Two generations of sharded hash sets, rotated every 12h: lookups consult
+// both, inserts go to the current one - effective coverage 12-24h, matching
+// the measured reality that ~100% of duplicate hits are younger than 24h.
+// This is a pure CACHE: ClickHouse seen_certs stays the authoritative
+// backstop, so eviction/rotation/cold-start cost IO but never correctness.
+// Novel keys enter the cache only after their certs insert is durable, so
+// memory can never drop a cert that was never written.
+const MEMDEDUP_SHARDS: usize = 32;
+const MEMDEDUP_CAP: u64 = 40_000_000; // stop caching beyond this - degrade to passthrough
+static MEMHIT_KEYS: AtomicU64 = AtomicU64::new(0);
+
+struct MemDedup {
+    cur: Vec<std::sync::RwLock<HashSet<[u8; 16]>>>,
+    prev: Vec<std::sync::RwLock<HashSet<[u8; 16]>>>,
+    count: AtomicU64,
+}
+
+static MEMDEDUP: std::sync::OnceLock<MemDedup> = std::sync::OnceLock::new();
+
+fn memdedup() -> &'static MemDedup {
+    MEMDEDUP.get_or_init(|| MemDedup {
+        cur: (0..MEMDEDUP_SHARDS).map(|_| std::sync::RwLock::new(HashSet::new())).collect(),
+        prev: (0..MEMDEDUP_SHARDS).map(|_| std::sync::RwLock::new(HashSet::new())).collect(),
+        count: AtomicU64::new(0),
+    })
+}
+
+fn hex16(k: &str) -> Option<[u8; 16]> {
+    if k.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let b = k.as_bytes();
+    for i in 0..16 {
+        let hi = (b[i * 2] as char).to_digit(16)?;
+        let lo = (b[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = (hi * 16 + lo) as u8;
+    }
+    Some(out)
+}
+
+fn memdedup_lookup(k: &str) -> bool {
+    let Some(key) = hex16(k) else { return false };
+    let md = memdedup();
+    let shard = (key[0] as usize) % MEMDEDUP_SHARDS;
+    if md.cur[shard].read().map(|s| s.contains(&key)).unwrap_or(false) {
+        return true;
+    }
+    md.prev[shard].read().map(|s| s.contains(&key)).unwrap_or(false)
+}
+
+fn memdedup_insert(k: &str) {
+    let Some(key) = hex16(k) else { return };
+    let md = memdedup();
+    if md.count.load(Ordering::Relaxed) >= MEMDEDUP_CAP {
+        return; // over capacity: degrade to ClickHouse passthrough, never grow unbounded
+    }
+    let shard = (key[0] as usize) % MEMDEDUP_SHARDS;
+    if let Ok(mut s) = md.cur[shard].write() {
+        if s.insert(key) {
+            md.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+// rotate: current becomes previous, previous is dropped, fresh current.
+// Every 12h - entries thus live 12-24h, mirroring the hit-age measurement.
+async fn memdedup_rotation_task() {
+    let mut interval = tokio::time::interval(Duration::from_secs(12 * 3600));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let md = memdedup();
+        for i in 0..MEMDEDUP_SHARDS {
+            if let (Ok(mut cur), Ok(mut prev)) = (md.cur[i].write(), md.prev[i].write()) {
+                let evicted = std::mem::take(&mut *prev);
+                *prev = std::mem::replace(&mut *cur, HashSet::new());
+                drop(evicted);
+            }
+        }
+        md.count.store(
+            md.prev.iter().filter_map(|s| s.read().ok()).map(|s| s.len() as u64).sum(),
+            Ordering::Relaxed,
+        );
+        info!("memdedup: rotation complete, {} keys carried over", md.count.load(Ordering::Relaxed));
+    }
+}
 use tokio_tungstenite::tungstenite::Message;
 
 #[tokio::main]
@@ -78,17 +167,19 @@ async fn main() -> Result<()> {
             let young = HIT_YOUNG.swap(0, Ordering::Relaxed);
             let mid = HIT_MID.swap(0, Ordering::Relaxed);
             let legacy = HIT_LEGACY.swap(0, Ordering::Relaxed);
+            let memhits = MEMHIT_KEYS.swap(0, Ordering::Relaxed);
             let hits = young + mid + legacy;
             if keys > 0 {
                 // warn-level on purpose: production runs logging_level=warn, and
                 // this telemetry is the measurement output, not noise.
                 warn!(
-                    "dedup-telemetry: keys={keys} hits={hits} ({:.1}%) young<24h={young} mid24h+={mid} legacy={legacy}",
-                    hits as f64 * 100.0 / keys as f64
+                    "dedup-telemetry: keys={keys} memhits={memhits} chhits={hits} young<24h={young} mid24h+={mid} legacy={legacy}",
                 );
             }
         }
     });
+
+    tokio::spawn(memdedup_rotation_task());
 
     let websocket_task = tokio::spawn(async move {
         read_websocket(&certstream_url, ws_sender_clone).await;
@@ -210,6 +301,22 @@ async fn filter_seen(
     client: &Client,
     rows: Vec<(CertificateRow, String)>,
 ) -> Vec<(CertificateRow, String)> {
+    if rows.is_empty() {
+        return rows;
+    }
+    // memory window first: a hit here is a certain duplicate (the key only
+    // enters the cache after its certs insert was durable) and saves the
+    // ClickHouse round trip plus - more importantly - the random spindle
+    // seeks the array is saturated with.
+    let before = rows.len();
+    let rows: Vec<(CertificateRow, String)> = rows
+        .into_iter()
+        .filter(|(_, k)| !memdedup_lookup(k))
+        .collect();
+    let memhits = before - rows.len();
+    if memhits > 0 {
+        MEMHIT_KEYS.fetch_add(memhits as u64, Ordering::Relaxed);
+    }
     if rows.is_empty() {
         return rows;
     }
@@ -367,6 +474,7 @@ async fn insert_records(
         {
             let client = client.clone();
             tokio::spawn(async move {
+                keys.iter().for_each(|k| memdedup_insert(k));
                 record_seen(&client, &keys).await;
             });
         }
