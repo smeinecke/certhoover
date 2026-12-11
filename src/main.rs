@@ -11,7 +11,18 @@ use publicsuffix::List;
 use std::collections::HashSet;
 use std::time::Duration;
 // systemd notification is only used if enabled in config
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio_tungstenite::connect_async;
+
+// hit-age telemetry counters - answers: what fraction of dedup hits would a
+// 1-2 day in-memory window absorb? ts is only accurate for keys written
+// after the 2026-12-11 ALTER (older rows carry the materialization stamp),
+// so anything before TS_ACCURATE_SINCE classifies as legacy/unknown.
+static LOOKUP_KEYS: AtomicU64 = AtomicU64::new(0);
+static HIT_YOUNG: AtomicU64 = AtomicU64::new(0); // first seen < 24h ago
+static HIT_MID: AtomicU64 = AtomicU64::new(0);   // first seen 24h+ ago, post-ALTER
+static HIT_LEGACY: AtomicU64 = AtomicU64::new(0); // pre-ALTER rows, true age unknown but old
+const TS_ACCURATE_SINCE: u32 = 1768088700; // 2026-12-11 01:25:00 UTC - ALTER completion minus margin
 use tokio_tungstenite::tungstenite::Message;
 
 #[tokio::main]
@@ -56,6 +67,27 @@ async fn main() -> Result<()> {
     }
 
     let ws_sender_clone = ws_sender.clone();
+    // hit-age telemetry reporter: emits per-minute dedup composition so the
+    // memory-window sizing question gets answered with real stream data.
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let keys = LOOKUP_KEYS.swap(0, Ordering::Relaxed);
+            let young = HIT_YOUNG.swap(0, Ordering::Relaxed);
+            let mid = HIT_MID.swap(0, Ordering::Relaxed);
+            let legacy = HIT_LEGACY.swap(0, Ordering::Relaxed);
+            let hits = young + mid + legacy;
+            if keys > 0 {
+                info!(
+                    "dedup-telemetry: keys={keys} hits={hits} ({:.1}%) young<24h={young} mid24h+={mid} legacy={legacy}",
+                    hits as f64 * 100.0 / keys as f64
+                );
+            }
+        }
+    });
+
     let websocket_task = tokio::spawn(async move {
         read_websocket(&certstream_url, ws_sender_clone).await;
     });
@@ -189,12 +221,28 @@ async fn filter_seen(
             .join(",");
         let res = client
             .query(&format!(
-                "SELECT lower(hex(h)) FROM seen_certs WHERE h IN ({list})"
+                "SELECT lower(hex(h)), toUnixTimestamp(ts) FROM seen_certs WHERE h IN ({list})"
             ))
-            .fetch_all::<String>()
+            .fetch_all::<(String, u32)>()
             .await;
         match res {
-            Ok(found) => known.extend(found),
+            Ok(found) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as u32)
+                    .unwrap_or(0);
+                LOOKUP_KEYS.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                for (_h, ts) in &found {
+                    if *ts < TS_ACCURATE_SINCE {
+                        HIT_LEGACY.fetch_add(1, Ordering::Relaxed);
+                    } else if now.saturating_sub(*ts) < 24 * 3600 {
+                        HIT_YOUNG.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        HIT_MID.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                known.extend(found.into_iter().map(|(h, _)| h));
+            }
             Err(e) => {
                 warn!("seen_certs lookup failed, inserting unfiltered: {e}");
                 return rows;
