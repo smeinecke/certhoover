@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use certhoover::batch_records;
+use certhoover::bloom::Bloom;
 use certhoover::config::AppConfig;
 use certhoover::reformat_cert_fields;
 use certhoover::CertificateRow;
@@ -11,7 +12,7 @@ use publicsuffix::List;
 use std::collections::HashSet;
 use std::time::Duration;
 // systemd notification is only used if enabled in config
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio_tungstenite::connect_async;
 
 // hit-age telemetry counters - answers: what fraction of dedup hits would a
@@ -35,6 +36,28 @@ const TS_ACCURATE_SINCE: u32 = 1768088700; // 2026-12-11 01:25:00 UTC - ALTER co
 const MEMDEDUP_SHARDS: usize = 32;
 const MEMDEDUP_CAP: u64 = 40_000_000; // stop caching beyond this - degrade to passthrough
 static MEMHIT_KEYS: AtomicU64 = AtomicU64::new(0);
+
+// ---- bloom filter front-end ----
+// Superset-of-seen_certs probabilistic filter. A NEGATIVE test proves the
+// key was never written - such keys skip the ClickHouse dedup lookup
+// entirely, eliminating the random spindle reads that saturate the array.
+// A positive test falls through to the authoritative lookup, so false
+// positives cost one lookup and false drops cannot exist. Keys enter the
+// filter inside record_seen (unconditionally, even if the ClickHouse write
+// fails - extras only cost lookups, missing keys would break the proof)
+// and during the initial backfill scan. See AGENTS.md for the full design.
+static BLOOM: std::sync::OnceLock<Option<Bloom>> = std::sync::OnceLock::new();
+static BLOOM_READ_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BLOOM_POSITIVE: AtomicU64 = AtomicU64::new(0); // needed the CH lookup
+static BLOOM_NEGATIVE: AtomicU64 = AtomicU64::new(0); // proven novel, no lookup
+
+fn bloom() -> Option<&'static Bloom> {
+    BLOOM.get().and_then(|o| o.as_ref())
+}
+
+fn bloom_read_active() -> bool {
+    BLOOM_READ_ACTIVE.load(Ordering::Relaxed)
+}
 
 struct MemDedup {
     cur: Vec<std::sync::RwLock<HashSet<[u8; 16]>>>,
@@ -168,18 +191,24 @@ async fn main() -> Result<()> {
             let mid = HIT_MID.swap(0, Ordering::Relaxed);
             let legacy = HIT_LEGACY.swap(0, Ordering::Relaxed);
             let memhits = MEMHIT_KEYS.swap(0, Ordering::Relaxed);
+            let bloompos = BLOOM_POSITIVE.swap(0, Ordering::Relaxed);
+            let bloomneg = BLOOM_NEGATIVE.swap(0, Ordering::Relaxed);
             let hits = young + mid + legacy;
-            if keys > 0 {
+            if keys > 0 || bloomneg > 0 {
                 // warn-level on purpose: production runs logging_level=warn, and
                 // this telemetry is the measurement output, not noise.
                 warn!(
-                    "dedup-telemetry: keys={keys} memhits={memhits} chhits={hits} young<24h={young} mid24h+={mid} legacy={legacy}",
+                    "dedup-telemetry: keys={keys} memhits={memhits} chhits={hits} young<24h={young} mid24h+={mid} legacy={legacy} bloompos={bloompos} bloomneg={bloomneg}",
                 );
             }
         }
     });
 
     tokio::spawn(memdedup_rotation_task());
+
+    if let Some(bcfg) = config.bloom.as_ref().filter(|b| !b.disabled) {
+        bloom_startup(bcfg, ch_client.clone()).await;
+    }
 
     let websocket_task = tokio::spawn(async move {
         read_websocket(&certstream_url, ws_sender_clone).await;
@@ -218,6 +247,207 @@ async fn main() -> Result<()> {
         h.await.context("Insert worker panicked")??;
     }
     Ok(())
+}
+
+// ---- bloom startup / persistence / backfill ----
+
+const BLOOM_PROGRESS_FILE: &str = "/var/lib/certhoover/bloom.progress";
+/// snapshot younger than this at startup means a clean SIGTERM shutdown -
+/// the filter is gapless and the read side may activate immediately.
+const CLEAN_SHUTDOWN_SECS: u64 = 30 * 60;
+/// after a crash (stale snapshot), gap keys need this long to age out of
+/// the measured ~100%-young-hit window before reads may activate.
+const STALE_GATE_SECS: u64 = 24 * 3600;
+const BACKFILL_PAGE: usize = 5_000_000;
+const BACKFILL_PAGE_SLEEP_MS: u64 = 250;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn write_snapshot_file(path: &str, b: &Bloom, complete: bool) {
+    let tmp = format!("{path}.tmp");
+    let bytes = b.snapshot_bytes(unix_now(), complete);
+    if let Err(e) = std::fs::write(&tmp, &bytes) {
+        warn!("bloom snapshot write failed: {e}");
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        warn!("bloom snapshot rename failed: {e}");
+    }
+}
+
+async fn bloom_startup(bcfg: &certhoover::config::BloomConfig, client: Client) {
+    let capacity = bcfg.capacity_keys;
+    let file = bcfg.file.clone();
+
+    // allocation must finish before BLOOM.set: workers start right after
+    // this function returns, and every record_seen key MUST land in the
+    // filter. zeroing ~11.5GB is a memory-bandwidth operation (~2s), so the
+    // pipeline startup cost is small. the slow part - reading the snapshot
+    // off disk - happens in the background below.
+    let bloom_instance = match Bloom::new(capacity) {
+        Some(b) => b,
+        None => {
+            warn!("bloom: allocation failed ({capacity} keys) - running without bloom, dedup unchanged");
+            let _ = BLOOM.set(None);
+            return;
+        }
+    };
+    if BLOOM.set(Some(bloom_instance)).is_err() {
+        warn!("bloom: already initialized - bug");
+        return;
+    }
+
+    // SIGTERM: final snapshot so deploy restarts reload a gapless filter.
+    // written to tmp + renamed, so a kill mid-write keeps the previous one.
+    {
+        let file = file.clone();
+        tokio::spawn(async move {
+            if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                sig.recv().await;
+                if let Some(b) = bloom() {
+                    warn!("bloom: SIGTERM - writing final snapshot");
+                    write_snapshot_file(&file, b, bloom_read_active());
+                    warn!("bloom: final snapshot written, exiting");
+                }
+                std::process::exit(0);
+            }
+        });
+    }
+
+    // periodic snapshots: crash protection. hourly sequential write.
+    {
+        let file = file.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Some(b) = bloom() {
+                    let complete = bloom_read_active();
+                    let f = file.clone();
+                    tokio::task::spawn_blocking(move || write_snapshot_file(&f, b, complete)).await.ok();
+                }
+            }
+        });
+    }
+
+    // background: snapshot load + activation decision + backfill launch.
+    // the load merges with OR semantics, so live hook inserts during it are
+    // never lost. ingestion does not wait for any of this.
+    tokio::spawn(async move {
+        let loaded = {
+            let file2 = file.clone();
+            tokio::task::spawn_blocking(move || {
+                std::fs::read(&file2).ok().and_then(|data| {
+                    let nbits = capacity * certhoover::bloom::BITS_PER_KEY;
+                    Bloom::parse_snapshot(&data, nbits)
+                })
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+
+        let mut need_backfill = true;
+        let mut resume_from: Option<String> = None;
+        if let Some((words, inserted, ts, complete)) = loaded {
+            if let Some(b) = bloom() {
+                b.load_words(&words, inserted);
+            }
+            let age = unix_now().saturating_sub(ts);
+            warn!("bloom: snapshot merged, {inserted} keys, complete={complete}, age={age}s");
+            match (complete, age <= CLEAN_SHUTDOWN_SECS) {
+                (true, true) => {
+                    BLOOM_READ_ACTIVE.store(true, Ordering::Relaxed);
+                    need_backfill = false;
+                    warn!("bloom: clean shutdown snapshot - read side ACTIVE immediately");
+                }
+                (true, false) => {
+                    // crash with a complete filter: no rescan needed, but gap
+                    // keys force the staleness gate before reads activate.
+                    need_backfill = false;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(STALE_GATE_SECS)).await;
+                        BLOOM_READ_ACTIVE.store(true, Ordering::Relaxed);
+                        warn!("bloom: staleness gate expired - read side ACTIVE");
+                    });
+                }
+                (false, true) => {
+                    // clean shutdown mid-backfill: hooks covered all writes
+                    // up to the final snapshot and nothing was written while
+                    // down, so resuming the scan at the progress position is
+                    // exact.
+                    resume_from = std::fs::read_to_string(BLOOM_PROGRESS_FILE).ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| s.len() == 32);
+                }
+                (false, false) => {
+                    // crash mid-backfill: keys written in the crash gap sort
+                    // anywhere in the keyspace, so a sorted resume would skip
+                    // those before the position. correctness demands a full
+                    // rescan from zero (loaded bits stay valid, scan is
+                    // idempotent - cost is only scan time).
+                }
+            }
+        }
+
+        // backfill runs inside this process so live hook inserts and the
+        // scan share one bitset - union of (table contents up to scan
+        // position) and (all keys written meanwhile) is exactly the
+        // invariant the read side needs at completion.
+        if need_backfill {
+            tokio::spawn(bloom_backfill(client, file, resume_from));
+        }
+    });
+}
+
+async fn bloom_backfill(client: Client, file: String, resume_from: Option<String>) {
+    warn!("bloom: backfill starting (resume_from={resume_from:?}) - throttled paginated scan");
+    let mut last = resume_from.unwrap_or_else(|| "00000000000000000000000000000000".to_string());
+    loop {
+        let q = format!(
+            "SELECT lower(hex(h)) FROM seen_certs WHERE h > unhex('{last}') ORDER BY h LIMIT {BACKFILL_PAGE}"
+        );
+        let page: Vec<String> = match client.query(&q).fetch_all::<String>().await {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("bloom backfill page failed, retrying in 60s: {e}");
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
+        };
+        let n = page.len();
+        if let Some(b) = bloom() {
+            for hexk in &page {
+                if let Some(key) = hex16(hexk) {
+                    b.insert(&key);
+                }
+            }
+        }
+        if let Some(maxk) = page.last() {
+            last = maxk.clone();
+            std::fs::write(BLOOM_PROGRESS_FILE, &last).ok();
+        }
+        if n < BACKFILL_PAGE {
+            break; // final partial page - scan complete
+        }
+        tokio::time::sleep(Duration::from_millis(BACKFILL_PAGE_SLEEP_MS)).await;
+    }
+    // scan finished: hooks covered concurrent writes, filter is now a proven
+    // superset of seen_certs. activate reads and persist the complete state.
+    BLOOM_READ_ACTIVE.store(true, Ordering::Relaxed);
+    if let Some(b) = bloom() {
+        let inserted = b.inserted();
+        let fp = b.fp_rate();
+        write_snapshot_file(&file, b, true);
+        std::fs::remove_file(BLOOM_PROGRESS_FILE).ok();
+        warn!("bloom: BACKFILL COMPLETE - {inserted} keys, fp_rate={fp:.4} - read side ACTIVE");
+    }
 }
 
 async fn maybe_create_table(client: &Client) -> anyhow::Result<()> {
@@ -320,6 +550,32 @@ async fn filter_seen(
     if rows.is_empty() {
         return rows;
     }
+    // bloom gate: negatives are PROVEN novel - they pass straight to the
+    // insert path with no ClickHouse lookup. positives keep the exact old
+    // behavior (authoritative lookup confirms or drops them).
+    let mut proven_novel: Vec<(CertificateRow, String)> = Vec::new();
+    let rows: Vec<(CertificateRow, String)> = if bloom_read_active() {
+        let b = bloom().expect("read-active implies allocated");
+        let mut lookup_rows = Vec::new();
+        for row in rows.into_iter() {
+            match hex16(&row.1) {
+                Some(key) if !b.test(&key) => {
+                    BLOOM_NEGATIVE.fetch_add(1, Ordering::Relaxed);
+                    proven_novel.push(row);
+                }
+                _ => {
+                    BLOOM_POSITIVE.fetch_add(1, Ordering::Relaxed);
+                    lookup_rows.push(row);
+                }
+            }
+        }
+        lookup_rows
+    } else {
+        rows
+    };
+    if rows.is_empty() {
+        return proven_novel;
+    }
     let mut known: HashSet<String> = HashSet::new();
     let keys: Vec<&str> = rows.iter().map(|(_, k)| k.as_str()).collect();
     for chunk in keys.chunks(DEDUP_CHUNK) {
@@ -358,12 +614,25 @@ async fn filter_seen(
             }
         }
     }
-    rows.into_iter()
+    let mut out = rows
+        .into_iter()
         .filter(|(_, k)| !known.contains(k))
-        .collect()
+        .collect::<Vec<_>>();
+    out.extend(proven_novel);
+    out
 }
 
 async fn record_seen(client: &Client, keys: &[String]) {
+    // bloom first, unconditionally: every key aimed at seen_certs must be in
+    // the filter before it can land in the table. Keys whose insert later
+    // fails become harmless filter-only entries (they cost one lookup).
+    if let Some(b) = bloom() {
+        for k in keys {
+            if let Some(key) = hex16(k) {
+                b.insert(&key);
+            }
+        }
+    }
     for chunk in keys.chunks(DEDUP_CHUNK) {
         let list = chunk
             .iter()

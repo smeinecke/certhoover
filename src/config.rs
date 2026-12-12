@@ -34,11 +34,36 @@ fn default_insert_workers() -> usize {
     4
 }
 
+
+#[derive(Debug, Deserialize)]
+pub struct BloomConfig {
+    /// bitset capacity in keys - sized for the converging corpus; exact
+    /// modulo sizing, positions depend on it so resizing means rebuild
+    #[serde(default = "default_bloom_capacity")]
+    pub capacity_keys: u64,
+    /// snapshot file path (root fs - NOT the contended array if avoidable)
+    #[serde(default = "default_bloom_file")]
+    pub file: String,
+    /// master switch - when false the process never allocates the bitset
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+fn default_bloom_capacity() -> u64 {
+    11_500_000_000
+}
+
+fn default_bloom_file() -> String {
+    "/var/lib/certhoover/bloom.snap".to_string()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AppConfig {
     pub certstream: CertstreamConfig,
     pub clickhouse: ClickhouseConfig,
     pub service: ServiceConfig,
+    #[serde(default)]
+    pub bloom: Option<BloomConfig>,
 }
 
 impl AppConfig {

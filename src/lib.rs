@@ -1,3 +1,4 @@
+pub mod bloom;
 pub mod config;
 pub use crate::config::ServiceConfig;
 use publicsuffix::Psl;
