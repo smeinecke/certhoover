@@ -47,6 +47,11 @@ static MEMHIT_KEYS: AtomicU64 = AtomicU64::new(0);
 // fails - extras only cost lookups, missing keys would break the proof)
 // and during the initial backfill scan. See AGENTS.md for the full design.
 static BLOOM: std::sync::OnceLock<Option<Bloom>> = std::sync::OnceLock::new();
+static KEY_TEE_DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn key_tee_dir() -> Option<&'static str> {
+    KEY_TEE_DIR.get().and_then(|o| o.as_deref())
+}
 static BLOOM_READ_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BLOOM_POSITIVE: AtomicU64 = AtomicU64::new(0); // needed the CH lookup
 static BLOOM_NEGATIVE: AtomicU64 = AtomicU64::new(0); // proven novel, no lookup
@@ -220,6 +225,18 @@ async fn main() -> Result<()> {
 
     let enable_systemd_notify = config.service.enable_systemd_notify.unwrap_or(false);
     let debug_log_first_batch_record = config.service.debug_log_first_batch_record;
+
+    if let Some(dir) = &config.service.key_tee_dir {
+        match std::fs::create_dir_all(dir) {
+            Ok(()) => {
+                info!("key tee active: appending seen keys to {dir}/keys-*.hex");
+                let _ = KEY_TEE_DIR.set(Some(dir.clone()));
+            }
+            Err(e) => warn!("key_tee_dir {dir} not creatable, tee disabled: {e}"),
+        }
+    } else {
+        let _ = KEY_TEE_DIR.set(None);
+    }
 
     // Parallel insert workers: each batch costs three serialized ClickHouse
     // round trips (dedup lookup, insert, record_seen) - a single consumer
@@ -678,6 +695,28 @@ async fn filter_seen(
     out
 }
 
+// UTC yyyymmdd-hh for tee rotation, without a date dependency: civil
+// calendar from unix epoch days (Hinnant's algorithm)
+fn hour_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = secs.div_euclid(86400);
+    let hour = secs.rem_euclid(86400) / 3600;
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 456) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}{m:02}{d:02}-{hour:02}")
+}
+
 async fn record_seen(client: &Client, keys: &[String]) {
     // bloom first, unconditionally: every key aimed at seen_certs must be in
     // the filter before it can land in the table. Keys whose insert later
@@ -687,6 +726,26 @@ async fn record_seen(client: &Client, keys: &[String]) {
             if let Some(key) = hex16(k) {
                 b.insert(&key);
             }
+        }
+    }
+    if let Some(dir) = key_tee_dir() {
+        // hourly rotation keeps files pull-and-delete friendly: a consumer
+        // rsyncs closed hours and removes them, never touching the live one
+        let stamp = hour_stamp();
+        let path = format!("{}/keys-{stamp}.hex", dir.trim_end_matches('/'));
+        let mut body = String::with_capacity(keys.len() * 33);
+        for k in keys {
+            body.push_str(k);
+            body.push('\n');
+        }
+        use tokio::io::AsyncWriteExt;
+        match tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(body.as_bytes()).await {
+                    warn!("key tee write failed: {e}");
+                }
+            }
+            Err(e) => warn!("key tee open failed: {e}"),
         }
     }
     for chunk in keys.chunks(DEDUP_CHUNK) {

@@ -28,6 +28,11 @@ pub struct ServiceConfig {
     pub insert_workers: usize,
     #[serde(default)]
     pub debug_log_first_batch_record: bool,
+    // when set, every key written to seen_certs is also appended to hourly
+    // rotating files in this directory - an append-only feed consumers like
+    // the ctwork02 prefilter replica pull to stay fresh
+    #[serde(default)]
+    pub key_tee_dir: Option<String>,
 }
 
 fn default_insert_workers() -> usize {
