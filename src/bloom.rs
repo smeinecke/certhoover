@@ -138,6 +138,12 @@ impl Bloom {
         Some((words, inserted, ts, flags & FLAG_COMPLETE != 0))
     }
 
+    /// OR a single word into the bitset - used by the streaming merge.
+    #[inline]
+    pub fn or_word(&self, idx: usize, w: u64) {
+        self.bits[idx].fetch_or(w, Ordering::Relaxed);
+    }
+
     /// Merge snapshot words into the live bitset with OR semantics.
     /// Bits only ever transition 0->1 in a bloom filter, so union-merge is
     /// safe against concurrent hook inserts during the load - a plain store

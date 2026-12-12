@@ -280,6 +280,49 @@ fn write_snapshot_file(path: &str, b: &Bloom, complete: bool) {
     }
 }
 
+/// Stream a snapshot file chunk by chunk, OR-merging words directly into
+/// the live bitset. Peak memory stays flat regardless of filter size.
+/// Returns (inserted, unix_ts, complete) or None if invalid/mismatched.
+fn stream_merge_snapshot(path: &str, capacity_keys: u64) -> Option<(u64, u64, bool)> {
+    use certhoover::bloom::{BITS_PER_KEY, FLAG_COMPLETE, SNAPSHOT_HEADER, SNAPSHOT_MAGIC};
+    use std::io::Read;
+    let b = bloom()?;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut header = vec![0u8; SNAPSHOT_HEADER];
+    f.read_exact(&mut header).ok()?;
+    if &header[0..8] != SNAPSHOT_MAGIC {
+        return None;
+    }
+    let nbits = u64::from_le_bytes(header[8..16].try_into().ok()?);
+    let inserted = u64::from_le_bytes(header[16..24].try_into().ok()?);
+    let ts = u64::from_le_bytes(header[24..32].try_into().ok()?);
+    let flags = u64::from_le_bytes(header[32..40].try_into().ok()?);
+    if nbits != capacity_keys * BITS_PER_KEY {
+        return None;
+    }
+    if b.nbits() != nbits {
+        return None;
+    }
+    // chunked merge: 1M u64 words (8MB) per iteration
+    let total_words = nbits.div_ceil(64) as usize;
+    let mut word_idx = 0usize;
+    let mut buf = vec![0u8; 8 * 1024 * 1024];
+    while word_idx < total_words {
+        let want = std::cmp::min(buf.len(), (total_words - word_idx) * 8);
+        if f.read_exact(&mut buf[..want]).is_err() {
+            return None;
+        }
+        for chunk in buf[..want].chunks_exact(8) {
+            let w = u64::from_le_bytes(chunk.try_into().ok()?);
+            if w != 0 {
+                b.or_word(word_idx, w);
+            }
+            word_idx += 1;
+        }
+    }
+    Some((inserted, ts, flags & FLAG_COMPLETE != 0))
+}
+
 async fn bloom_startup(bcfg: &certhoover::config::BloomConfig, client: Client) {
     let capacity = bcfg.capacity_keys;
     let file = bcfg.file.clone();
@@ -340,13 +383,14 @@ async fn bloom_startup(bcfg: &certhoover::config::BloomConfig, client: Client) {
     // the load merges with OR semantics, so live hook inserts during it are
     // never lost. ingestion does not wait for any of this.
     tokio::spawn(async move {
+        // streaming merge: reading the whole snapshot into memory first
+        // would transiently triple the footprint (bitset + file bytes +
+        // parsed words) and thrash the host. chunk-wise OR-merge peaks at
+        // the bitset plus a few MB of buffer.
         let loaded = {
             let file2 = file.clone();
             tokio::task::spawn_blocking(move || {
-                std::fs::read(&file2).ok().and_then(|data| {
-                    let nbits = capacity * certhoover::bloom::BITS_PER_KEY;
-                    Bloom::parse_snapshot(&data, nbits)
-                })
+                stream_merge_snapshot(&file2, capacity)
             })
             .await
             .ok()
@@ -355,10 +399,7 @@ async fn bloom_startup(bcfg: &certhoover::config::BloomConfig, client: Client) {
 
         let mut need_backfill = true;
         let mut resume_from: Option<String> = None;
-        if let Some((words, inserted, ts, complete)) = loaded {
-            if let Some(b) = bloom() {
-                b.load_words(&words, inserted);
-            }
+        if let Some((inserted, ts, complete)) = loaded {
             let age = unix_now().saturating_sub(ts);
             warn!("bloom: snapshot merged, {inserted} keys, complete={complete}, age={age}s");
             match (complete, age <= CLEAN_SHUTDOWN_SECS) {
@@ -423,10 +464,25 @@ async fn bloom_backfill(client: Client, file: String, resume_from: Option<String
         };
         let n = page.len();
         if let Some(b) = bloom() {
-            for hexk in &page {
-                if let Some(key) = hex16(hexk) {
-                    b.insert(&key);
-                }
+            // parallel insert: single-threaded random access over 11.5GB is
+            // memory-latency bound (and fault-paced while pages recover from
+            // swap) - spreading across cores pipelines the latency. chunks
+            // keep their key order, only insertion order across the bitset
+            // changes, which is irrelevant for a filter.
+            const INSERT_THREADS: usize = 8;
+            let mut handles = Vec::new();
+            for chunk in page.chunks(page.len().div_ceil(INSERT_THREADS).max(1)) {
+                let chunk: Vec<String> = chunk.to_vec();
+                handles.push(tokio::task::spawn_blocking(move || {
+                    for hexk in &chunk {
+                        if let Some(key) = hex16(hexk) {
+                            b.insert(&key);
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.await.ok();
             }
         }
         if let Some(maxk) = page.last() {
