@@ -113,6 +113,46 @@ impl Bloom {
         out
     }
 
+    /// Stream the snapshot to a writer without copying the bitset: the
+    /// naive serialize-then-write transiently doubles the 6GB footprint,
+    /// which is exactly what OOM-killed shutdown writes on this host.
+    pub fn write_snapshot_streaming<W: std::io::Write>(
+        &self,
+        mut w: W,
+        unix_ts: u64,
+        complete: bool,
+    ) -> std::io::Result<()> {
+        w.write_all(SNAPSHOT_MAGIC)?;
+        w.write_all(&self.nbits.to_le_bytes())?;
+        w.write_all(&self.inserted().to_le_bytes())?;
+        w.write_all(&unix_ts.to_le_bytes())?;
+        w.write_all(&(if complete { FLAG_COMPLETE } else { 0 }).to_le_bytes())?;
+        // chunk the word serialization: 1MB staging buffer instead of 6GB copy
+        let mut buf = Vec::with_capacity(131072 * 8);
+        for chunk in self.bits.chunks(131072) {
+            buf.clear();
+            for word in chunk {
+                buf.extend_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
+            }
+            w.write_all(&buf)?;
+        }
+        w.flush()
+    }
+
+    /// Read just the header flags of a snapshot file - used to never let an
+    /// incomplete state overwrite a complete one on disk.
+    pub fn probe_snapshot_complete(data: &[u8], expected_nbits: u64) -> Option<bool> {
+        if data.len() < SNAPSHOT_HEADER || &data[0..8] != SNAPSHOT_MAGIC {
+            return None;
+        }
+        let nbits = u64::from_le_bytes(data[8..16].try_into().ok()?);
+        if nbits != expected_nbits {
+            return None;
+        }
+        let flags = u64::from_le_bytes(data[32..40].try_into().ok()?);
+        Some(flags & FLAG_COMPLETE != 0)
+    }
+
     /// Parse a snapshot. nbits must match the running configuration exactly -
     /// positions depend on it, so a resized filter must be rebuilt.
     pub fn parse_snapshot(data: &[u8], expected_nbits: u64) -> Option<(Vec<u64>, u64, u64, bool)> {

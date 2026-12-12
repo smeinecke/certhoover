@@ -286,9 +286,25 @@ fn unix_now() -> u64 {
 }
 
 fn write_snapshot_file(path: &str, b: &Bloom, complete: bool) {
+    // never overwrite a complete snapshot with an incomplete one: partial
+    // bitsets carry zero read-side value, and clobbering good state forces
+    // a pointless full rescan (this exact regression happened in prod).
+    if !complete {
+        if let Ok(mut f) = std::fs::File::open(path) {
+            let mut head = [0u8; 64];
+            use std::io::Read;
+            let n = f.read(&mut head).unwrap_or(0);
+            if Bloom::probe_snapshot_complete(&head[..n], b.nbits()) == Some(true) {
+                warn!("bloom: keeping existing COMPLETE snapshot - not overwriting with partial state");
+                return;
+            }
+        }
+    }
     let tmp = format!("{path}.tmp");
-    let bytes = b.snapshot_bytes(unix_now(), complete);
-    if let Err(e) = std::fs::write(&tmp, &bytes) {
+    let written = std::fs::File::create(&tmp)
+        .map(std::io::BufWriter::new)
+        .and_then(|w| b.write_snapshot_streaming(w, unix_now(), complete));
+    if let Err(e) = written {
         warn!("bloom snapshot write failed: {e}");
         return;
     }
@@ -710,7 +726,7 @@ fn hour_stamp() -> String {
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 456) / 153;
+    let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
