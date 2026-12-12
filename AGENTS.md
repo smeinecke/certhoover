@@ -24,3 +24,21 @@ Design (user approved tight variant: ~2% FP):
   persistent ready-marker file.
 - verify memory headroom on the 31GB host before activation; ClickHouse page
   cache needs drop as dedup reads vanish, partially compensating.
+
+## Sizing reality check (2026-12-12, hard-won)
+
+The approved 11.5GB tight variant (11.5B keys x 8 bits) is PHYSICALLY
+incompatible with the 31GB host: OOM-killed roughly hourly (10:28, 09:21,
+08:17, 06:13...), each SIGKILL losing the final snapshot and forcing a
+crash-path full rescan - sisyphean. Deployed compromise:
+
+- capacity 6B keys x 8 bits = 6GB bitset. Interim FP ~15% at the current
+  10.6B-key corpus (still eliminates ~84% of novel-key lookups), converging
+  to <1% as the 190d TTL shrinks the table toward ~4.7B keys.
+- batch channel 64 -> 12 slots: the old depth x 50k fat rows was a multi-GB
+  backpressure memory bomb feeding the OOM.
+- positions depend on nbits: any capacity change invalidates snapshots and
+  requires rescanning from zero (parse rejects mismatched nbits safely).
+
+Lesson: on this box, memory economics dominate every bloom design choice.
+Measure host memory pressure before changing capacity upward again.

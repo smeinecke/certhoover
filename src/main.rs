@@ -158,7 +158,7 @@ async fn main() -> Result<()> {
     // per-client buffer - the server drops certs when IT fills, so every
     // message of slack here is loss avoidance.
     let (ws_sender, ws_receiver) = tokio::sync::mpsc::channel(32768);
-    let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(64);
+    let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(12);
 
     let batch_size = config.service.batch_size;
     let max_batch_age = Duration::from_secs(config.service.max_batch_age_secs);
