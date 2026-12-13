@@ -21,7 +21,7 @@ use tokio_tungstenite::connect_async;
 // so anything before TS_ACCURATE_SINCE classifies as legacy/unknown.
 static LOOKUP_KEYS: AtomicU64 = AtomicU64::new(0);
 static HIT_YOUNG: AtomicU64 = AtomicU64::new(0); // first seen < 24h ago
-static HIT_MID: AtomicU64 = AtomicU64::new(0);   // first seen 24h+ ago, post-ALTER
+static HIT_MID: AtomicU64 = AtomicU64::new(0); // first seen 24h+ ago, post-ALTER
 static HIT_LEGACY: AtomicU64 = AtomicU64::new(0); // pre-ALTER rows, true age unknown but old
 const TS_ACCURATE_SINCE: u32 = 1768088700; // 2026-12-11 01:25:00 UTC - ALTER completion minus margin
 
@@ -84,8 +84,12 @@ static MEMDEDUP: std::sync::OnceLock<MemDedup> = std::sync::OnceLock::new();
 
 fn memdedup() -> &'static MemDedup {
     MEMDEDUP.get_or_init(|| MemDedup {
-        cur: (0..MEMDEDUP_SHARDS).map(|_| std::sync::RwLock::new(HashSet::new())).collect(),
-        prev: (0..MEMDEDUP_SHARDS).map(|_| std::sync::RwLock::new(HashSet::new())).collect(),
+        cur: (0..MEMDEDUP_SHARDS)
+            .map(|_| std::sync::RwLock::new(HashSet::new()))
+            .collect(),
+        prev: (0..MEMDEDUP_SHARDS)
+            .map(|_| std::sync::RwLock::new(HashSet::new()))
+            .collect(),
         count: AtomicU64::new(0),
     })
 }
@@ -108,10 +112,17 @@ fn memdedup_lookup(k: &str) -> bool {
     let Some(key) = hex16(k) else { return false };
     let md = memdedup();
     let shard = (key[0] as usize) % MEMDEDUP_SHARDS;
-    if md.cur[shard].read().map(|s| s.contains(&key)).unwrap_or(false) {
+    if md.cur[shard]
+        .read()
+        .map(|s| s.contains(&key))
+        .unwrap_or(false)
+    {
         return true;
     }
-    md.prev[shard].read().map(|s| s.contains(&key)).unwrap_or(false)
+    md.prev[shard]
+        .read()
+        .map(|s| s.contains(&key))
+        .unwrap_or(false)
 }
 
 fn memdedup_insert(k: &str) {
@@ -139,15 +150,22 @@ async fn memdedup_rotation_task() {
         for i in 0..MEMDEDUP_SHARDS {
             if let (Ok(mut cur), Ok(mut prev)) = (md.cur[i].write(), md.prev[i].write()) {
                 let evicted = std::mem::take(&mut *prev);
-                *prev = std::mem::replace(&mut *cur, HashSet::new());
+                *prev = std::mem::take(&mut *cur);
                 drop(evicted);
             }
         }
         md.count.store(
-            md.prev.iter().filter_map(|s| s.read().ok()).map(|s| s.len() as u64).sum(),
+            md.prev
+                .iter()
+                .filter_map(|s| s.read().ok())
+                .map(|s| s.len() as u64)
+                .sum(),
             Ordering::Relaxed,
         );
-        info!("memdedup: rotation complete, {} keys carried over", md.count.load(Ordering::Relaxed));
+        info!(
+            "memdedup: rotation complete, {} keys carried over",
+            md.count.load(Ordering::Relaxed)
+        );
     }
 }
 use tokio_tungstenite::tungstenite::Message;
@@ -263,7 +281,14 @@ async fn main() -> Result<()> {
         let client = ch_client.clone();
         let rx = shared_receiver.clone();
         worker_handles.push(tokio::spawn(async move {
-            insert_records(client, rx, enable_systemd_notify, debug_log_first_batch_record, id).await
+            insert_records(
+                client,
+                rx,
+                enable_systemd_notify,
+                debug_log_first_batch_record,
+                id,
+            )
+            .await
         }));
     }
     info!("started {workers} insert workers");
@@ -355,8 +380,9 @@ fn stream_merge_snapshot(path: &str, capacity_keys: u64) -> Option<(u64, u64, bo
         if f.read_exact(&mut buf[..want]).is_err() {
             return None;
         }
-        for chunk in buf[..want].chunks_exact(8) {
-            let w = u64::from_le_bytes(chunk.try_into().ok()?);
+        let (words8, _) = buf[..want].as_chunks::<8>();
+        for chunk in words8 {
+            let w = u64::from_le_bytes(*chunk);
             if w != 0 {
                 b.or_word(word_idx, w);
             }
@@ -393,7 +419,9 @@ async fn bloom_startup(bcfg: &certhoover::config::BloomConfig, client: Client) {
     {
         let file = file.clone();
         tokio::spawn(async move {
-            if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
                 sig.recv().await;
                 if let Some(b) = bloom() {
                     warn!("bloom: SIGTERM - writing final snapshot");
@@ -416,7 +444,9 @@ async fn bloom_startup(bcfg: &certhoover::config::BloomConfig, client: Client) {
                 if let Some(b) = bloom() {
                     let complete = bitset_complete();
                     let f = file.clone();
-                    tokio::task::spawn_blocking(move || write_snapshot_file(&f, b, complete)).await.ok();
+                    tokio::task::spawn_blocking(move || write_snapshot_file(&f, b, complete))
+                        .await
+                        .ok();
                 }
             }
         });
@@ -432,12 +462,10 @@ async fn bloom_startup(bcfg: &certhoover::config::BloomConfig, client: Client) {
         // the bitset plus a few MB of buffer.
         let loaded = {
             let file2 = file.clone();
-            tokio::task::spawn_blocking(move || {
-                stream_merge_snapshot(&file2, capacity)
-            })
-            .await
-            .ok()
-            .flatten()
+            tokio::task::spawn_blocking(move || stream_merge_snapshot(&file2, capacity))
+                .await
+                .ok()
+                .flatten()
         };
 
         let mut need_backfill = true;
@@ -469,7 +497,8 @@ async fn bloom_startup(bcfg: &certhoover::config::BloomConfig, client: Client) {
                     // up to the final snapshot and nothing was written while
                     // down, so resuming the scan at the progress position is
                     // exact.
-                    resume_from = std::fs::read_to_string(BLOOM_PROGRESS_FILE).ok()
+                    resume_from = std::fs::read_to_string(BLOOM_PROGRESS_FILE)
+                        .ok()
                         .map(|s| s.trim().to_string())
                         .filter(|s| s.len() == 32);
                 }
@@ -769,7 +798,12 @@ async fn record_seen(client: &Client, keys: &[String]) {
             body.push('\n');
         }
         use tokio::io::AsyncWriteExt;
-        match tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await {
+        match tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await
+        {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(body.as_bytes()).await {
                     warn!("key tee write failed: {e}");
@@ -793,7 +827,9 @@ async fn record_seen(client: &Client, keys: &[String]) {
 
 async fn insert_records(
     client: Client,
-    batch_receiver: std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<TransparencyRecord>>>>,
+    batch_receiver: std::sync::Arc<
+        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<TransparencyRecord>>>,
+    >,
     enable_systemd_notify: bool,
     debug_log_first_batch_record: bool,
     worker_id: usize,

@@ -263,7 +263,10 @@ mod tests {
         for i in 0..1000u64 {
             assert!(b2.test(&key(i)), "restored filter must contain all keys");
         }
-        assert!(!b2.test(&key(999_999)), "restored filter must not contain strangers");
+        assert!(
+            !b2.test(&key(999_999)),
+            "restored filter must not contain strangers"
+        );
     }
 
     #[test]

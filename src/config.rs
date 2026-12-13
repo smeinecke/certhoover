@@ -39,7 +39,6 @@ fn default_insert_workers() -> usize {
     4
 }
 
-
 #[derive(Debug, Deserialize)]
 pub struct BloomConfig {
     /// bitset capacity in keys - sized for the converging corpus; exact

@@ -111,8 +111,7 @@ fn test_root_domain_uses_real_psl() {
     // The vendored list makes suffix lookups follow the real PSL: a
     // multi-label public suffix must NOT collapse to last-two-labels.
     // (List::default() is empty - that was the production bug.)
-    let list =
-        List::from_bytes(include_bytes!("../public_suffix_list.dat")).unwrap();
+    let list = List::from_bytes(include_bytes!("../public_suffix_list.dat")).unwrap();
 
     let mk = |domains: &[&str]| {
         let data = TransparencyRecordData {
