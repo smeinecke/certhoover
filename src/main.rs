@@ -53,6 +53,12 @@ fn key_tee_dir() -> Option<&'static str> {
     KEY_TEE_DIR.get().and_then(|o| o.as_deref())
 }
 static BLOOM_READ_ACTIVE: AtomicBool = AtomicBool::new(false);
+// true once the in-memory bitset is a proven superset of seen_certs -
+// either a complete snapshot merged or the scan finished. NOT the read
+// gate: a crash-stale but complete bitset is still complete, and must
+// be written as such - otherwise restarts trap in the staleness gate
+// forever (the prod incident: writes blocked, gate re-armed every restart)
+static BITSET_COMPLETE: AtomicBool = AtomicBool::new(false);
 static BLOOM_POSITIVE: AtomicU64 = AtomicU64::new(0); // needed the CH lookup
 static BLOOM_NEGATIVE: AtomicU64 = AtomicU64::new(0); // proven novel, no lookup
 
@@ -62,6 +68,10 @@ fn bloom() -> Option<&'static Bloom> {
 
 fn bloom_read_active() -> bool {
     BLOOM_READ_ACTIVE.load(Ordering::Relaxed)
+}
+
+fn bitset_complete() -> bool {
+    BITSET_COMPLETE.load(Ordering::Relaxed)
 }
 
 struct MemDedup {
@@ -387,7 +397,7 @@ async fn bloom_startup(bcfg: &certhoover::config::BloomConfig, client: Client) {
                 sig.recv().await;
                 if let Some(b) = bloom() {
                     warn!("bloom: SIGTERM - writing final snapshot");
-                    write_snapshot_file(&file, b, bloom_read_active());
+                    write_snapshot_file(&file, b, bitset_complete());
                     warn!("bloom: final snapshot written, exiting");
                 }
                 std::process::exit(0);
@@ -404,7 +414,7 @@ async fn bloom_startup(bcfg: &certhoover::config::BloomConfig, client: Client) {
             loop {
                 interval.tick().await;
                 if let Some(b) = bloom() {
-                    let complete = bloom_read_active();
+                    let complete = bitset_complete();
                     let f = file.clone();
                     tokio::task::spawn_blocking(move || write_snapshot_file(&f, b, complete)).await.ok();
                 }
@@ -433,6 +443,9 @@ async fn bloom_startup(bcfg: &certhoover::config::BloomConfig, client: Client) {
         let mut need_backfill = true;
         let mut resume_from: Option<String> = None;
         if let Some((inserted, ts, complete)) = loaded {
+            if complete {
+                BITSET_COMPLETE.store(true, Ordering::Relaxed);
+            }
             let age = unix_now().saturating_sub(ts);
             warn!("bloom: snapshot merged, {inserted} keys, complete={complete}, age={age}s");
             match (complete, age <= CLEAN_SHUTDOWN_SECS) {
@@ -529,6 +542,7 @@ async fn bloom_backfill(client: Client, file: String, resume_from: Option<String
     }
     // scan finished: hooks covered concurrent writes, filter is now a proven
     // superset of seen_certs. activate reads and persist the complete state.
+    BITSET_COMPLETE.store(true, Ordering::Relaxed);
     BLOOM_READ_ACTIVE.store(true, Ordering::Relaxed);
     if let Some(b) = bloom() {
         let inserted = b.inserted();
